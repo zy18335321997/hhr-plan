@@ -42,6 +42,7 @@ _FORMULA_TOKEN = re.compile(r"\$([^$\s]+)\$")
 _DETAIL_KEYS = (
     "fields",
     "formulaMap",
+    "formulaValue",
     "controls",
     "selectNodeObj",
     "selectNodeId",
@@ -50,6 +51,19 @@ _DETAIL_KEYS = (
     "appTypeName",
     "flowNodeList",
     "flowNodeAppDtos",
+    "fieldNodeName",
+    "fieldControlName",
+    "unit",
+    "hourFieldValue",
+    "minuteFieldValue",
+    "secondFieldValue",
+    "subProcessName",
+    "subProcessId",
+    "controlName",
+    "sourceEntityName",
+    "executeTime",
+    "time",
+    "number",
 )
 
 
@@ -309,10 +323,26 @@ def _names_from_entry(entry) -> tuple:
     return node_name, field_name
 
 
+def _part_name(entry, kind) -> str:
+    """Name of a node or field from a formulaMap entry keyed by that id."""
+    node_name, field_name = _names_from_entry(entry)
+    if kind == "node":
+        return node_name or (_first(entry, "name", "nodeName") if isinstance(entry, dict) else "")
+    if field_name:
+        return field_name
+    if isinstance(entry, dict):
+        return _first(entry, "name", "controlName", "fieldName")
+    return node_name
+
+
 def _lookup_formula(inner, formula_map, node_index) -> tuple:
     """Return display, resolved, node_id, control_id, node_name, field_name."""
     node_id, control_id = _split_ref(inner)
     node_name, field_name = _names_from_entry(_formula_entry(formula_map, inner))
+    if not node_name and node_id:
+        node_name = _part_name(_formula_entry(formula_map, node_id), "node")
+    if not field_name and control_id:
+        field_name = _part_name(_formula_entry(formula_map, control_id), "field")
     if not node_name and node_id:
         node_name = (node_index.get(node_id) or {}).get("name") or ""
     if node_name and field_name:

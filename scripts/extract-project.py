@@ -949,6 +949,74 @@ def _remember_detail(snapshot, pid, node_id, payload) -> None:
         return
 
 
+
+def _workflow_siblings(wf_data) -> dict:
+    if not isinstance(wf_data, dict):
+        return {}
+    return {
+        key: value for key, value in wf_data.items()
+        if isinstance(key, str) and not key.startswith("_") and isinstance(value, dict)
+    }
+
+
+def _write_all_editor_configs(node_configs, raw_nodes) -> int:
+    """Write readable editor_config for every non-helper business node.
+
+    getNodeDetail is still only fetched when needed. Nodes whose structure
+    already has conditions, formulas, triggers, or related-field sources
+    are rendered here so they appear in _node_configs.json too.
+    """
+    if not isinstance(node_configs, dict) or not isinstance(raw_nodes, dict):
+        return 0
+    added = 0
+    for pid, wf_data in raw_nodes.items():
+        siblings = _workflow_siblings(wf_data)
+        if not siblings:
+            continue
+        wf_name = wf_data.get("_name", str(pid)[:16]) if isinstance(wf_data, dict) else str(pid)[:16]
+        rows = node_configs.get(pid)
+        if not isinstance(rows, list):
+            rows = []
+            node_configs[pid] = rows
+        by_id = {row.get("node_id"): row for row in rows if isinstance(row, dict)}
+        for nkey, node in siblings.items():
+            if node_editor_config.is_helper_node(node):
+                continue
+            node_id = node.get("nodeId") or node.get("id") or nkey
+            editor = node_editor_config.resolve_editor_config(
+                node,
+                flow_nodes=siblings,
+                detail_seen=node_editor_config._detail_was_read(node),
+            )
+            mapping = field_mappings.resolve_field_mappings(node)
+            row = by_id.get(node_id)
+            if row is None:
+                row = {
+                    "pid": pid,
+                    "wf_name": wf_name,
+                    "node_id": node_id,
+                    "node_name": node.get("name") or "",
+                    "type_id": _detail_type_id(node),
+                }
+                rows.append(row)
+                by_id[node_id] = row
+                added += 1
+            if editor:
+                row["editor_config"] = editor
+            if mapping and not row.get("field_mappings"):
+                row["field_mappings"] = mapping
+            elif mapping:
+                row["field_mappings"] = mapping
+            sources = field_mappings._sources(node)
+            formula = None
+            for source in sources:
+                if isinstance(source, dict) and source.get("formulaValue"):
+                    formula = source.get("formulaValue")
+            if formula and "formulaValue" not in row:
+                row["formulaValue"] = formula
+    return added
+
+
 def extract_node_detail_configs(base_url: str, node_data: dict, project_dir: str,
                                 merge_existing: bool = False, snapshot=None) -> dict:
     """Call getNodeDetail and save readable editor config.
@@ -1012,7 +1080,16 @@ def extract_node_detail_configs(base_url: str, node_data: dict, project_dir: str
 
     if not detail_jobs:
         print("  No nodes need getNodeDetail")
-        return {}
+        node_configs = {}
+        if merge_existing:
+            node_configs = _load_node_configs(project_dir)
+        added = _write_all_editor_configs(node_configs, raw_nodes)
+        if node_configs:
+            configs_file = os.path.join(project_dir, "_node_configs.json")
+            with open(configs_file, "w", encoding="utf-8") as f:
+                json.dump(node_configs, f, ensure_ascii=False, indent=2)
+            print(f"  Saved to _node_configs.json")
+        return node_configs if added or node_configs else {}
 
     print(f"  Extracting editor configs for {len(detail_jobs)} nodes...")
     node_configs = {}
@@ -1099,6 +1176,8 @@ def extract_node_detail_configs(base_url: str, node_data: dict, project_dir: str
                 config["fields"] = node.get("fields")
             if detail_view.get("formulaMap"):
                 config["formulaMap"] = detail_view.get("formulaMap")
+            if detail_view.get("formulaValue"):
+                config["formulaValue"] = detail_view.get("formulaValue")
             if detail_view.get("selectNodeObj"):
                 config["selectNodeObj"] = detail_view.get("selectNodeObj")
 
@@ -1112,6 +1191,8 @@ def extract_node_detail_configs(base_url: str, node_data: dict, project_dir: str
 
         except Exception as e:
             errors += 1
+
+    _write_all_editor_configs(node_configs, raw_nodes)
 
     # Save. Cookie rows replace the same node_id; MCP rows for other nodes stay.
     configs_file = os.path.join(project_dir, "_node_configs.json")
@@ -1542,6 +1623,7 @@ def _field_detail(flat, node) -> dict:
     return {
         "fields": fields or [],
         "formulaMap": flat.get("formulaMap") if isinstance(flat.get("formulaMap"), dict) else {},
+        "formulaValue": flat.get("formulaValue") or "",
         "selectNodeObj": flat.get("selectNodeObj") if isinstance(flat.get("selectNodeObj"), dict) else {},
         "controls": controls,
     }
@@ -1667,13 +1749,16 @@ def _enrich_readable_field_mappings(base_url, project_dir, snapshot) -> bool:
         changed = True
         time.sleep(0.15)
 
+    raw_nodes = mcp_workflow_structure.nodes_document(snapshot)
+    if _write_all_editor_configs(configs, raw_nodes):
+        changed = True
     if changed:
         with open(os.path.join(project_dir, "_node_configs.json"), "w", encoding="utf-8") as handle:
             json.dump(configs, handle, ensure_ascii=False, indent=2)
         with open(os.path.join(project_dir, mcp_workflow_structure.SNAPSHOT_NAME), "w", encoding="utf-8") as handle:
             json.dump(snapshot, handle, ensure_ascii=False, indent=2)
         with open(os.path.join(project_dir, "nodes.json"), "w", encoding="utf-8") as handle:
-            json.dump(mcp_workflow_structure.nodes_document(snapshot), handle, ensure_ascii=False, indent=2)
+            json.dump(raw_nodes, handle, ensure_ascii=False, indent=2)
         print("  可读节点配置已写入 _node_configs.json")
     return changed
 

@@ -284,7 +284,7 @@ class PersistEditorTests(unittest.TestCase):
         rows = {row["node_id"]: row for row in saved["proc-query"]}
         self.assertEqual(rows["nodeQuery"]["editor_config"]["lines"], QUERY_LINES)
         self.assertEqual(rows["nodeQuery"]["editor_config"]["raw"]["findFields"], [])
-        self.assertNotIn("armElse", rows)
+        self.assertTrue(rows["armElse"]["editor_config"].get("default_branch"))
         self.assertNotIn("audit", rows)
 
     def test_structure_fetch_fills_a_query_and_leaves_the_else_arm(self):
@@ -371,6 +371,138 @@ class PersistEditorTests(unittest.TestCase):
         self.assertTrue(rows["node-else"]["editor_config"]["default_branch"])
         self.assertIn("将字段 状态 设为 done", rows["node-update"]["field_mappings"]["lines"][0])
         self.assertIn("将字段 状态 设为 done", rows["node-update"]["editor_config"]["lines"])
+
+
+class ComputeAndRelatedNodeTests(unittest.TestCase):
+    def test_function_and_number_formulas_render_readable_text(self):
+        trigger = "nodeTrigger"
+        month = {
+            "typeId": 9,
+            "actionId": 106,
+            "name": "函数计算月",
+            "formulaValue": f"MONTH(${trigger}-ctrlMonth$)",
+            "formulaMap": {
+                trigger: {"name": "工作表事件触发", "type": "0"},
+                "ctrlMonth": {"name": "考勤月份", "type": "15"},
+            },
+        }
+        editor = node_editor_config.resolve_editor_config(month, detail_seen=True)
+        self.assertIn("运算：函数计算", editor["lines"])
+        self.assertIn("公式：MONTH(考勤月份)", editor["lines"])
+        self.assertEqual(editor["raw"]["formulaValue"], month["formulaValue"])
+        self.assertEqual(editor["gaps"], [])
+        self.assertFalse(node_editor_config.needs_editor_detail(month))
+
+        attendance = {
+            "typeId": 9,
+            "actionId": 100,
+            "name": "数值运算1",
+            "formulaValue": (
+                f"${trigger}-ctrlFull$-${trigger}-ctrlAttend$-${trigger}-ctrlLeave$"
+            ),
+            "formulaMap": {
+                trigger: {"name": "工作表事件触发"},
+                "ctrlFull": {"name": "全勤所需天数"},
+                "ctrlAttend": {"name": "出勤天数"},
+                "ctrlLeave": {"name": "请假天数"},
+            },
+        }
+        editor = node_editor_config.resolve_editor_config(attendance, detail_seen=True)
+        self.assertIn("运算：数值运算", editor["lines"])
+        self.assertIn("公式：全勤所需天数 - 出勤天数 - 请假天数", editor["lines"])
+        self.assertNotIn("结构未包含可显示的编辑项", "".join(editor["lines"]))
+
+        fine = {
+            "typeId": 9,
+            "actionId": 106,
+            "name": "函数计算",
+            "formulaValue": "$nodeRel-ctrlFine$*$nodeNum-number_fx_id$*2",
+            "formulaMap": {
+                "nodeRel": {"name": "从关联字段获取1"},
+                "ctrlFine": {"name": "半天罚金"},
+                "nodeNum": {"name": "数值运算1"},
+                "number_fx_id": {"name": "结果"},
+            },
+        }
+        editor = node_editor_config.resolve_editor_config(fine, detail_seen=True)
+        self.assertIn("公式：半天罚金 * 数值运算1 / 结果 * 2", editor["lines"])
+
+    def test_date_math_and_count_rows_use_source_fields(self):
+        date_node = {
+            "typeId": 9,
+            "actionId": 101,
+            "name": "为日期加减时间",
+            "formulaValue": "+8d",
+            "fieldNodeName": "工作表事件触发",
+            "fieldControlName": "此月一号",
+            "unit": "d",
+        }
+        editor = node_editor_config.resolve_editor_config(date_node, detail_seen=True)
+        self.assertIn("运算：日期运算", editor["lines"])
+        self.assertIn("基准字段：工作表事件触发 / 此月一号", editor["lines"])
+        self.assertIn("公式：+8d", editor["lines"])
+        self.assertFalse(editor.get("unresolved"))
+
+        count = {
+            "typeId": 9,
+            "actionId": 105,
+            "name": "统计数据条数",
+            "selectNodeName": "从工作表获取记录",
+            "selectNodeObj": {"name": "从工作表获取记录", "appName": "请假记录表"},
+        }
+        editor = node_editor_config.resolve_editor_config(count, detail_seen=True)
+        self.assertIn("运算：统计数据条数", editor["lines"])
+        self.assertIn("统计对象：从工作表获取记录 / 请假记录表", editor["lines"])
+        self.assertFalse(node_editor_config.needs_editor_detail(count))
+        self.assertTrue(node_editor_config.needs_editor_detail({"typeId": 9, "actionId": 106, "name": "函数计算"}))
+
+    def test_related_field_delay_and_subprocess_lines(self):
+        related = {
+            "typeId": 6,
+            "actionId": 20,
+            "name": "从关联字段获取1",
+            "controlName": "岗位",
+            "sourceEntityName": "岗位表",
+            "selectNodeName": "从关联字段获取",
+        }
+        editor = node_editor_config.resolve_editor_config(related)
+        self.assertIn("操作：获取关联记录", editor["lines"])
+        self.assertIn("关联字段：岗位", editor["lines"])
+        self.assertIn("来源工作表：岗位表", editor["lines"])
+        self.assertIn("来源节点：从关联字段获取", editor["lines"])
+        self.assertNotIn("将字段", " ".join(editor["lines"]))
+
+        delay = node_editor_config.resolve_editor_config({
+            "typeId": 12,
+            "name": "延时一段时间",
+            "minuteFieldValue": {"fieldValue": "1"},
+        }, detail_seen=True)
+        self.assertIn("延时：1 分钟", delay["lines"])
+        self.assertEqual(delay["gaps"], [])
+        self.assertFalse(node_editor_config.needs_editor_detail({
+            "typeId": 12,
+            "minuteFieldValue": {"fieldValue": "1"},
+        }))
+
+        call = node_editor_config.resolve_editor_config({
+            "typeId": 16,
+            "name": "子流程",
+            "subProcessId": "proc-leave",
+            "subProcessName": "每日出勤表请假",
+        })
+        self.assertIn("子流程：每日出勤表请假", call["lines"])
+        self.assertEqual(call["raw"]["subProcessName"], "每日出勤表请假")
+
+    def test_related_record_query_names_the_source(self):
+        editor = node_editor_config.resolve_editor_config({
+            "typeId": 13,
+            "actionId": 401,
+            "name": "从记录获取关联记录",
+            "selectNodeObj": {"name": "查询请假单"},
+            "operateCondition": [],
+        }, detail_seen=True)
+        self.assertIn("获取方式：从记录获取多条", editor["lines"])
+        self.assertIn("关联记录来源：查询请假单", editor["lines"])
 
 
 if __name__ == "__main__":

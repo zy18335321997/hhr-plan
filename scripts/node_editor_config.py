@@ -55,6 +55,9 @@ _EDITOR_KEYS = (
     "fieldValue", "pushType", "executeTime", "time", "unit", "subProcessId",
     "prompt", "model", "viewId", "fileName", "sourceEntityName",
     "worksheetId", "worksheetName",
+    "formulaValue", "fieldNodeName", "fieldControlName", "controlName",
+    "hourFieldValue", "minuteFieldValue", "secondFieldValue",
+    "subProcessName", "number",
 )
 _EMPTY_LIST_KEYS = {
     "conditions", "filters", "operateCondition", "sorts", "findFields",
@@ -155,6 +158,8 @@ _ACTION_LABELS = {
     101: "日期运算",
     102: "JavaScript",
     103: "Python",
+    105: "统计数据条数",
+    106: "函数计算",
     210: "条件循环",
     211: "次数循环",
 }
@@ -455,7 +460,7 @@ def _primary_missing(node) -> bool:
     type_id = flow_node_type(node)
     sources = _sources(node)
     if type_id == 12:
-        return not any(_text(_pick(sources, key)) for key in ("executeTime", "time", "unit"))
+        return not _delay_duration_lines(sources)
     if type_id == 14:
         return not _text(_pick(sources, "code"))
     return False
@@ -485,6 +490,8 @@ def needs_editor_detail(node, flow_nodes=None) -> bool:
     if _worksheet_trigger_missing_event(node) or _assign_fields_unnamed(node):
         return True
     if _primary_missing(node):
+        return True
+    if _compute_settings_missing(node) or _relation_source_missing(node) or _subprocess_name_missing(node):
         return True
     return False
 
@@ -730,6 +737,192 @@ def _not_found_lines(sources) -> list:
     return lines
 
 
+
+def _field_value_text(value) -> str:
+    if isinstance(value, dict):
+        return _text(value.get("fieldValue") or value.get("value"))
+    return _text(value)
+
+
+def _delay_duration_lines(sources) -> list:
+    """Read official duration keys, then hour/minute/second backups."""
+    lines = []
+    when = _text(_pick(sources, "executeTime"))
+    if when:
+        lines.append(f"执行时间：{when}")
+    time_value = _text(_pick(sources, "time"))
+    unit = _text(_pick(sources, "unit"))
+    parts = []
+    hours = _field_value_text(_pick(sources, "hourFieldValue"))
+    minutes = _field_value_text(_pick(sources, "minuteFieldValue"))
+    seconds = _field_value_text(_pick(sources, "secondFieldValue"))
+    if hours:
+        parts.append(f"{hours} 小时")
+    if minutes:
+        parts.append(f"{minutes} 分钟")
+    if seconds:
+        parts.append(f"{seconds} 秒")
+    if time_value:
+        shown = time_value if not unit else f"{time_value} {unit}"
+        lines.append(f"延时：{shown}")
+    elif parts:
+        lines.append("延时：" + " ".join(parts))
+    elif unit:
+        lines.append(f"延时单位：{unit}")
+    return lines
+
+
+def _render_compute_formula(value, formula_map, index) -> tuple:
+    """Return (text, resolved). Prefer a field name over 'node / field'."""
+    raw = _text(value)
+    if not raw:
+        return "", True
+    unresolved = False
+
+    def replace(match):
+        nonlocal unresolved
+        display, ok, _node_id, control_id, node_name, field_name = field_mappings._lookup_formula(
+            match.group(1), formula_map, index,
+        )
+        if not ok:
+            unresolved = True
+        if field_name and node_name and (control_id == "number_fx_id" or field_name == "结果"):
+            return f"{node_name} / {field_name}"
+        if field_name:
+            return field_name
+        return display
+
+    rendered = field_mappings._FORMULA_TOKEN.sub(replace, raw)
+    if field_mappings._FORMULA_TOKEN.search(rendered):
+        unresolved = True
+    rendered = field_mappings.re.sub(r"(?<=\S)([+\-*/])(?=\S)", r" \1 ", rendered)
+    return rendered, not unresolved
+
+
+def _object_name(obj) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    return _first(obj, "name", "selectNodeName", "appName", "sourceEntityName")
+
+
+def _compute_lines(node, sources, formula_map, index, detail_seen) -> tuple:
+    lines = []
+    gaps = []
+    unresolved = False
+    action_id = _action_id(node)
+    if action_id in _ACTION_LABELS:
+        lines.append(f"运算：{_ACTION_LABELS[action_id]}")
+    elif action_id is not None:
+        lines.append(f"运算：actionId={action_id}")
+
+    if action_id == 105:
+        select_name = _text(_pick(sources, "selectNodeName"))
+        obj = _pick(sources, "selectNodeObj")
+        name = select_name or _object_name(obj)
+        sheet = ""
+        if isinstance(obj, dict):
+            sheet = _first(obj, "appName", "sourceEntityName")
+        sheet = sheet or _sheet_name(sources)
+        if name and sheet and sheet != name:
+            lines.append(f"统计对象：{name} / {sheet}")
+        elif name or sheet:
+            lines.append(f"统计对象：{name or sheet}")
+        elif detail_seen:
+            lines.append("统计对象：未返回")
+            gaps.append({
+                "field": "selectNodeObj",
+                "reason": "not_in_detail",
+                "detail": "统计数据条数节点未返回 selectNodeName 或 selectNodeObj",
+            })
+        else:
+            lines.append("统计对象：结构数据未包含")
+            gaps.append({
+                "field": "selectNodeObj",
+                "reason": "not_in_structure",
+                "detail": "统计对象在 getNodeDetail 的 selectNodeObj",
+            })
+        return lines, gaps, unresolved
+
+    formula = _text(_pick(sources, "formulaValue")) or _text(_pick(sources, "fieldValue"))
+    field_node = _text(_pick(sources, "fieldNodeName"))
+    field_control = _text(_pick(sources, "fieldControlName"))
+    unit = _text(_pick(sources, "unit"))
+    if action_id == 101:
+        if field_node and field_control:
+            lines.append(f"基准字段：{field_node} / {field_control}")
+        elif field_control or field_node:
+            lines.append(f"基准字段：{field_control or field_node}")
+    if formula:
+        rendered, ok = _render_compute_formula(formula, formula_map, index)
+        lines.append(f"公式：{rendered}")
+        unresolved = unresolved or not ok
+    elif detail_seen:
+        lines.append("公式：未返回")
+        gaps.append({
+            "field": "formulaValue",
+            "reason": "not_in_detail",
+            "detail": "getNodeDetail 未返回 formulaValue",
+        })
+    else:
+        lines.append("公式：结构数据未包含")
+        gaps.append({
+            "field": "formulaValue",
+            "reason": "not_in_structure",
+            "detail": "运算公式在 getNodeDetail 的 formulaValue",
+        })
+    if action_id == 101 and unit:
+        lines.append(f"单位：{unit}")
+    return lines, gaps, unresolved
+
+
+def _relation_get_lines(sources) -> list:
+    control = _text(_pick(sources, "controlName"))
+    sheet = _text(_pick(sources, "sourceEntityName")) or _sheet_name(sources)
+    node_name = _text(_pick(sources, "selectNodeName"))
+    obj = _pick(sources, "selectNodeObj")
+    if isinstance(obj, dict):
+        control = control or _first(obj, "controlName")
+        sheet = sheet or _first(obj, "sourceEntityName", "appName")
+        node_name = node_name or _first(obj, "name", "selectNodeName")
+    lines = []
+    if control:
+        lines.append(f"关联字段：{control}")
+    if sheet:
+        lines.append(f"来源工作表：{sheet}")
+    if node_name:
+        lines.append(f"来源节点：{node_name}")
+    return lines
+
+
+def _compute_settings_missing(node) -> bool:
+    if flow_node_type(node) != 9 and _kind(node) not in {"compute", "rollup"}:
+        return False
+    sources = _sources(node)
+    action_id = _action_id(node)
+    if action_id == 105:
+        obj = _pick(sources, "selectNodeObj")
+        return not (_text(_pick(sources, "selectNodeName")) or (isinstance(obj, dict) and obj))
+    if action_id == 101:
+        return not (
+            _text(_pick(sources, "formulaValue", "fieldValue"))
+            or _text(_pick(sources, "fieldControlName"))
+        )
+    return not _text(_pick(sources, "formulaValue", "fieldValue"))
+
+
+def _relation_source_missing(node) -> bool:
+    if flow_node_type(node) != 6 or _action_id(node) != 20:
+        return False
+    return not _relation_get_lines(_sources(node))
+
+
+def _subprocess_name_missing(node) -> bool:
+    if flow_node_type(node) != 16 and _kind(node) != "sub_process":
+        return False
+    sources = _sources(node)
+    return not (_text(_pick(sources, "subProcessName")) or _text(_pick(sources, "subProcessId")))
+
+
 def _shows_random(action_id) -> bool:
     return action_id in (406, 407)
 
@@ -743,8 +936,13 @@ def _query_lines(node, sources, formula_map, index, controls, detail_seen) -> tu
         lines.append(f"获取方式：{_ACTION_LABELS[action_id]}")
     sheet = _sheet_name(sources)
     select_name = _text(_pick(sources, "selectNodeName"))
+    select_obj = _pick(sources, "selectNodeObj")
+    if not select_name and isinstance(select_obj, dict):
+        select_name = _object_name(select_obj)
     if sheet:
         lines.append(f"选择工作表：{sheet}")
+    elif select_name and action_id == 401:
+        lines.append(f"关联记录来源：{select_name}")
     elif select_name:
         lines.append(f"选择多条数据节点：{select_name}")
     elif action_id == 420:
@@ -958,23 +1156,34 @@ def _generic_lines(sources) -> list:
         rendered = [text for text in (_account_text(item) for item in accounts) if text]
         if rendered:
             lines.append("收件人：" + "、".join(rendered))
+    lines.extend(_delay_duration_lines(sources))
+    process_name = _text(_pick(sources, "subProcessName"))
+    process_id = _text(_pick(sources, "subProcessId"))
+    if process_name:
+        lines.append(f"子流程：{process_name}")
+    elif process_id:
+        lines.append(f"子流程：{process_id}")
+    formula = _text(_pick(sources, "formulaValue"))
+    if formula:
+        rendered, _ok = _render_compute_formula(
+            formula, _formula_map(sources), _node_index(sources),
+        )
+        lines.append(f"公式：{rendered}")
     pairs = (
         ("method", "请求方法"),
         ("url", "请求地址"),
         ("subject", "邮件主题"),
         ("content", "内容"),
-        ("executeTime", "执行时间"),
-        ("time", "延时"),
-        ("unit", "延时单位"),
         ("fieldValue", "公式"),
         ("prompt", "提示词"),
         ("model", "模型"),
-        ("subProcessId", "子流程"),
         ("fileName", "文件名"),
         ("link", "链接"),
         ("viewId", "视图"),
     )
     for key, label in pairs:
+        if key == "fieldValue" and formula:
+            continue
         value = _pick(sources, key)
         if isinstance(value, str) and value.strip():
             shown = value.strip()
@@ -1063,6 +1272,15 @@ def _raw_view(node, sources, tokens) -> dict:
     fields = _pick(sources, "fields")
     if isinstance(fields, list) and fields:
         raw["fields"] = fields
+    for key in (
+        "formulaValue", "formulaMap", "fieldNodeName", "fieldControlName",
+        "unit", "hourFieldValue", "minuteFieldValue", "secondFieldValue",
+        "subProcessId", "subProcessName", "selectNodeName", "selectNodeObj",
+        "controlName", "sourceEntityName", "number",
+    ):
+        value = _pick(sources, key)
+        if value not in (None, "", [], {}):
+            raw[key] = value
     return raw
 
 
@@ -1137,6 +1355,14 @@ def resolve_editor_config(node, detail=None, flow_nodes=None, detail_seen=None) 
             assignment_lines, pending = _assignment_lines(node, flat)
             lines.extend(assignment_lines)
             unresolved = unresolved or pending
+    elif type_id == 9 or _kind(node) in {"compute", "rollup"}:
+        kind = "compute"
+        compute_lines, compute_gaps, pending = _compute_lines(
+            node, sources, formula_map, index, detail_seen,
+        )
+        lines.extend(compute_lines)
+        gaps.extend(compute_gaps)
+        unresolved = unresolved or pending
     elif type_id == 6 or _kind(node) in {
         "create_record", "add_record", "update_record", "delete_record",
         "batch_create", "batch_update", "get_relation",
@@ -1144,12 +1370,19 @@ def resolve_editor_config(node, detail=None, flow_nodes=None, detail_seen=None) 
         kind = "data_op"
         if action_id in _ACTION_LABELS:
             lines.append(f"操作：{_ACTION_LABELS[action_id]}")
-        assignment_lines, pending = _assignment_lines(node, flat)
-        if assignment_lines:
-            lines.extend(assignment_lines)
-            unresolved = unresolved or pending
-        elif _sheet_name(sources):
-            lines.append(f"目标工作表：{_sheet_name(sources)}")
+        if action_id == 20:
+            relation_lines = _relation_get_lines(sources)
+            if relation_lines:
+                lines.extend(relation_lines)
+            elif _sheet_name(sources):
+                lines.append(f"目标工作表：{_sheet_name(sources)}")
+        else:
+            assignment_lines, pending = _assignment_lines(node, flat)
+            if assignment_lines:
+                lines.extend(assignment_lines)
+                unresolved = unresolved or pending
+            elif _sheet_name(sources):
+                lines.append(f"目标工作表：{_sheet_name(sources)}")
         if action_id == 3:
             lines.append(f"彻底删除记录，不放入回收站：{'是' if _pick(sources, 'destroy') is True else '否'}")
         filter_text, pending, filter_tokens = _render_filter(sources, formula_map, index, controls)
@@ -1160,7 +1393,9 @@ def resolve_editor_config(node, detail=None, flow_nodes=None, detail_seen=None) 
     else:
         kind = TYPE_NAMES.get(type_id, _kind(node) or "node")
 
-    if type_id not in (0, 1, 2) and not _is_query_like(node):
+    if type_id == 9 or _kind(node) in {"compute", "rollup"}:
+        pass
+    elif type_id not in (0, 1, 2) and not _is_query_like(node):
         lines.extend(_generic_lines(sources))
     elif type_id in (16, 26) or _kind(node) in {"sub_process", "approval_block"}:
         lines.extend(_generic_lines(sources))
