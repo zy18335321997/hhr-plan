@@ -18,6 +18,12 @@ jobs:
         with:
           python-version: '3.10'
 
+      # preflight.sh runs hap-flow-exec tests, which import hap_cli and patch
+      # private DSL helpers. The repo names hap-cli 0.9.14 for those internals
+      # (PyPI package hap-cli; import name hap_cli). No login is required.
+      - name: Install hap-cli
+        run: python3 -m pip install 'hap-cli==0.9.14'
+
       - name: Run deterministic preflight
         run: bash scripts/preflight.sh commit
 
@@ -203,6 +209,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+
+      # Same pin as Preflight Checks. Executor tests import hap_cli.core and
+      # patch workflow_node_dsl; live preflight in this job uses a snapshot.
+      - name: Install hap-cli
+        run: python3 -m pip install 'hap-cli==0.9.14'
 
       - name: Compile executor scripts
         run: python3 -m py_compile hap-flow-exec/scripts/*.py
